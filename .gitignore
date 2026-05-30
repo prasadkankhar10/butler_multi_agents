@@ -1,0 +1,43 @@
+# Python
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.Python
+env/
+pip-log.txt
+pip-delete-this-directory.txt
+
+# Node / JS
+node_modules/
+dist/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.eslintcache
+
+# Databases & Configs
+*.db
+*.sqlite3
+butler_memory.db
+test_memory.db
+config.json
+
+# Audio & Media
+*.wav
+*.mp3
+temp_*.wav
+temp_*.mp3
+silero_vad.onnx
+
+# Logs and Scratch
+*.log
+scratch/
+grep.exe.stackdump
+response_to_*.txt
+models/
+
+# OS Files
+.DS_Store
+Thumbs.db
