@@ -110,6 +110,10 @@ class AudioPipeline:
         # VAD status
         self.vad_local = SileroVADLocal()
         
+        self.tts_queue = queue.Queue()
+        self.tts_thread = threading.Thread(target=self._tts_worker, daemon=True)
+        self.tts_thread.start()
+        
         # Callback for final processed texts
         self.text_callback = None
         
@@ -143,6 +147,21 @@ class AudioPipeline:
         self.stt_queue = queue.Queue()
         self.stt_worker = threading.Thread(target=self._stt_worker_loop, daemon=True)
         self.stt_worker.start()
+        
+        # Run global file cleaner to delete leftover files from previous sessions
+        self._cleanup_temp_files()
+        
+        # Start listening immediately (leverages Cloud APIs before local models are ready)
+        self.start_listening()
+        
+    def _cleanup_temp_files(self):
+        """Delete any leftover temporary audio files."""
+        import glob
+        for pattern in ["temp_tts_*.wav", "temp_tts_*.mp3", "temp_edge_*.mp3", "temp_input*.wav"]:
+            for f in glob.glob(pattern):
+                try:
+                    os.remove(f)
+                except: pass
 
     def _stt_worker_loop(self):
         """Dedicated thread to process STT sequentially, preventing CTranslate2 crashes."""
@@ -162,8 +181,8 @@ class AudioPipeline:
             
             # 1. Faster-Whisper
             from faster_whisper import WhisperModel
-            logger.info("Loading Faster-Whisper base.en model...")
-            self.whisper_model = WhisperModel("base.en", device="cpu", compute_type="int8")
+            logger.info("Loading Faster-Whisper small model...")
+            self.whisper_model = WhisperModel("small", device="cpu", compute_type="int8")
             logger.info("Faster-Whisper initialized.")
             
             # 2. Kokoro-ONNX
@@ -212,7 +231,6 @@ class AudioPipeline:
             )
             
             logger.info("Local Speech models initialization complete.")
-            self.start_listening()
         except Exception as e:
             logger.error(f"Error initializing local speech models: {e}")
 
@@ -357,7 +375,7 @@ class AudioPipeline:
         """This is called for each audio block from sounddevice."""
         if status:
             logger.warning(f"Sounddevice input status warning: {status}")
-        if self.is_listening and not self.is_speaking:
+        if self.is_listening:
             # Downmix to mono if multi-channel
             if indata.ndim > 1 and indata.shape[1] > 1:
                 mono_data = np.mean(indata, axis=1).astype(np.float32)
@@ -399,6 +417,8 @@ class AudioPipeline:
         
         speaking_state = False
         speech_buffer = []
+        import collections
+        pre_speech_buffer = collections.deque(maxlen=15) # Keep last ~0.48s of audio to catch first syllables
         silence_frames = 0
         silence_warning_counter = 0
         diag_log_counter = 0  # For periodic RMS/VAD diagnostics
@@ -406,8 +426,7 @@ class AudioPipeline:
         # Parameters for timing
         # 16000 samples/sec. Frame size is 512 samples.
         # So 1 frame = 512 / 16000 = 0.032 seconds = 32ms.
-        # 1.0 second silence = 1.0 / 0.032 = approx 31 frames.
-        max_silence_frames = 12  # approx 0.38 seconds of silence to trigger end-of-speech (near real-time)
+        max_silence_frames = 45  # approx 1.44 seconds of silence to trigger end-of-speech
         speech_min_frames = 6    # ignore sounds shorter than 190ms
         
         # Energy threshold VAD parameters (as fallback)
@@ -443,12 +462,18 @@ class AudioPipeline:
                     vad_prob = float(self.vad_local.is_speech(frame_1d))
                     self._last_vad_prob = vad_prob
                     threshold = self.api_manager.config.get("voice", {}).get("vad_threshold", 0.5)
+                    energy_threshold = 0.012
+                    
+                    if getattr(self, "is_speaking", False):
+                        # Strict threshold during TTS playback to ignore speaker echo
+                        threshold = 0.90
+                        energy_threshold = 0.15
+                        
                     is_speech_frame = (vad_prob > threshold)
                     
                     # Energy-based fallback: if Silero consistently gives near-zero prob 
                     # but RMS indicates real audio, fall back to energy detection.
                     # This handles mic types not well-modeled by Silero.
-                    energy_threshold = 0.012  # Tuned: above room noise, below speech
                     if not is_speech_frame and rms > energy_threshold:
                         is_speech_frame = True
                         if vad_prob < 0.01:  # Silero seems non-functional for this mic
@@ -456,6 +481,8 @@ class AudioPipeline:
                 else:
                     # Pure energy fallback when VAD not loaded
                     energy_threshold = 0.012
+                    if getattr(self, "is_speaking", False):
+                        energy_threshold = 0.15
                     is_speech_frame = (rms > energy_threshold)
                     self._last_vad_prob = rms
 
@@ -468,12 +495,22 @@ class AudioPipeline:
                     threshold = self.api_manager.config.get("voice", {}).get("vad_threshold", 0.5)
                     logger.info(f"[AUDIO DIAG] RMS={rms:.5f} VAD_prob={vad_prob:.3f} threshold={threshold:.2f} speaking_state={speaking_state} queue_size={self.audio_queue.qsize()}")
 
+                if not speaking_state:
+                    pre_speech_buffer.append(frame_1d)
+
                 if is_speech_frame:
+                    if getattr(self, "is_speaking", False):
+                        logger.warning("VAD: Voice Barge-in detected! Interrupting AI speech...")
+                        self.interrupt_speech()
+                        while not self.tts_queue.empty():
+                            try: self.tts_queue.get_nowait()
+                            except queue.Empty: break
+
                     if not speaking_state:
                         # User started speaking
                         logger.info(f"VAD: Voice detected! (RMS={rms:.4f} prob={vad_prob:.3f}) Recording speech...")
                         speaking_state = True
-                        speech_buffer = []
+                        speech_buffer = list(pre_speech_buffer)
                         self.vad_local.reset_states()
                         if self.vad_callback:
                             try:
@@ -544,16 +581,34 @@ class AudioPipeline:
                     wf.setframerate(self.sample_rate)
                     wf.writeframes(pcm_data.tobytes())
                     
-                # Perform STT transcription locally using Faster-Whisper
-                if self.whisper_model:
-                    logger.info("Transcribing audio locally using Faster-Whisper...")
-                    segments, info = self.whisper_model.transcribe(temp_wav, beam_size=5)
-                    transcription = "".join([segment.text for segment in segments])
-                    logger.info(f"Faster-Whisper Transcription: '{transcription}'")
-                else:
-                    logger.warning("Local Whisper model not initialized yet. Falling back to Groq API...")
-                    transcription = self.api_manager.transcribe_audio(temp_wav)
-                    logger.info(f"Groq Whisper Transcription: '{transcription}'")
+                transcription = None
+                
+                # 1. Try Groq STT (Online Primary)
+                try:
+                    logger.info("Transcribing audio using Groq Whisper API (Primary)...")
+                    transcription = self.api_manager.transcribe_audio_groq(temp_wav)
+                except Exception as e:
+                    logger.warning(f"Groq STT failed: {e}. Falling back to Gemini STT...")
+                    
+                # 2. Try Gemini Native Audio (Online Secondary)
+                if not transcription:
+                    try:
+                        logger.info("Transcribing audio using Gemini Native Audio (Secondary)...")
+                        transcription = self.api_manager.transcribe_audio_gemini(temp_wav)
+                    except Exception as e:
+                        logger.warning(f"Gemini STT failed: {e}. Falling back to Local Offline Whisper...")
+                        
+                # 3. Try Local Faster-Whisper (Offline Fallback)
+                if not transcription:
+                    if self.whisper_model:
+                        logger.info("Transcribing audio using Local Faster-Whisper (Fallback)...")
+                        segments, info = self.whisper_model.transcribe(temp_wav, beam_size=5)
+                        transcription = "".join([segment.text for segment in segments])
+                    else:
+                        logger.error("No STT engine available!")
+                        transcription = ""
+                        
+                logger.info(f"Final Transcription: '{transcription}'")
                 
                 # Clean up temp file
                 if os.path.exists(temp_wav):
@@ -606,9 +661,17 @@ class AudioPipeline:
                     pass
 
     def interrupt_speech(self):
-        """Immediately stop any current speech playback."""
+        """Immediately stop any current speech playback and clear pending queues."""
         self.is_speaking = False
         self.interrupted = True
+        
+        # Clear all pending messages from the main TTS queue so older responses are abandoned
+        while not self.tts_queue.empty():
+            try:
+                self.tts_queue.get_nowait()
+            except queue.Empty:
+                break
+        
         
         # Stop winsound
         if winsound:
@@ -616,33 +679,37 @@ class AudioPipeline:
                 winsound.PlaySound(None, winsound.SND_PURGE)
             except: pass
             
-        # Stop WMP
-        if hasattr(self, "active_player") and self.active_player:
+        # Stop MP3 via MCI
+        if hasattr(self, "active_player_alias") and self.active_player_alias:
             try:
-                self.active_player.controls.stop()
+                import ctypes
+                ctypes.windll.winmm.mciSendStringW(f'stop {self.active_player_alias}', None, 0, 0)
             except: pass
 
     # --- Text To Speech (TTS) ---
     def speak(self, text, voice=None):
-        """Speak out loud using Kokoro, Piper, Edge-TTS or fall back to SAPI5, prefetching to eliminate lag."""
+        """Enqueue text to be spoken by the TTS worker."""
         if not text:
             return
+        logger.info(f"Speaking request enqueued: {text}")
+        self.tts_queue.put((text, voice))
+
+    def _tts_worker(self):
+        """Background thread that pulls from tts_queue and speaks sequentially."""
+        while True:
+            item = self.tts_queue.get()
+            if item is None:
+                break
+            text, voice = item
             
-        logger.info(f"Speaking request received...")
-        
-        # If already speaking (e.g. Main Hall is talking), interrupt it so the new voice takes priority
-        if getattr(self, "is_speaking", False):
-            self.interrupt_speech()
-            time.sleep(0.2) # Allow current stream to tear down
+            self.interrupted = False
+            self.is_speaking = True
+            self.active_player = None
             
-        if not hasattr(self, "speak_lock"):
-            self.speak_lock = threading.Lock()
-            
-        with self.speak_lock:
-            logger.info(f"Speaking: {text}")
+            logger.info(f"TTS Worker playing: {text}")
             self.is_speaking = True
             self.interrupted = False
-            self.active_player = None
+            self.active_player_alias = None
             
             voice_str = voice or self.voice
             
@@ -670,137 +737,151 @@ class AudioPipeline:
                         loop.run_until_complete(self._speak_edge_tts(clean_text, voice_str))
                         loop.close()
                     self.is_speaking = False
-                    return
+                    continue
                 except Exception as e:
                     logger.error(f"Single-shot speech failed: {e}. Falling back to prefetch streamer...")
 
             # For longer text or fallback: prefetch sentence-by-sentence in a background thread to eliminate any gap!
             # Split on punctuation or newlines so bulleted lists and long paragraphs are properly streamed
             sentences = re.split(r'(?<=[.!?:\n])\s+', clean_text)
-        sentences = [s.strip() for s in sentences if s.strip() and len(s.strip()) > 1]
-        
-        audio_queue = queue.Queue()
-        
-        def prefetch_worker():
-            for idx, sentence in enumerate(sentences):
-                if not self.is_speaking:
-                    break
+            sentences = [s.strip() for s in sentences if s.strip() and len(s.strip()) > 1]
+            
+            audio_queue = queue.Queue()
+            
+            def prefetch_worker():
+                for idx, sentence in enumerate(sentences):
+                    if not getattr(self, "is_speaking", False):
+                        break
+                    try:
+                        thread_id = threading.get_ident()
+                        
+                        if voice_str.startswith("kokoro:"):
+                            voice_profile = voice_str.split(":", 1)[1]
+                            import soundfile as sf
+                            temp_wav = f"temp_tts_stream_{thread_id}_{idx}.wav"
+                            samples, sample_rate = self.kokoro.create(sentence, voice=voice_profile, speed=1.0, lang="en-us")
+                            sf.write(temp_wav, samples, sample_rate)
+                            audio_queue.put((temp_wav, "wav", idx))
+                            
+                        elif voice_str.startswith("piper:") or voice_str == "piper":
+                            voice_profile = voice_str.split(":", 1)[1] if ":" in voice_str else "en_US-lessac-medium"
+                            piper_exe = os.path.join(self.models_dir, "piper", "piper", "piper.exe")
+                            voice_path = os.path.join(self.models_dir, "piper", f"{voice_profile}.onnx")
+                            temp_wav = f"temp_tts_stream_{thread_id}_{idx}.wav"
+                            
+                            import subprocess
+                            p = subprocess.Popen(
+                                [piper_exe, "--model", voice_path, "--output_file", temp_wav],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+                            )
+                            p.communicate(input=sentence)
+                            audio_queue.put((temp_wav, "wav", idx))
+                            
+                        else:
+                            # Edge-TTS (Save to MP3)
+                            import edge_tts
+                            temp_mp3 = f"temp_tts_stream_{thread_id}_{idx}.mp3"
+                            selected_voice = voice_str
+                            if selected_voice.startswith("kokoro:") or selected_voice.startswith("piper:"):
+                                selected_voice = "en-US-GuyNeural"
+                                
+                            # Edge TTS async communicator
+                            async def run_edge_save():
+                                communicate = edge_tts.Communicate(sentence, selected_voice)
+                                await communicate.save(temp_mp3)
+                                
+                            loop = asyncio.new_event_loop()
+                            loop.run_until_complete(run_edge_save())
+                            loop.close()
+                            audio_queue.put((temp_mp3, "mp3", idx))
+                            
+                    except Exception as e:
+                        logger.error(f"Prefetch failed for '{sentence}': {e}")
+                        audio_queue.put((sentence, "sapi", idx))
+                        
+                # Put None to signal end of stream
+                audio_queue.put((None, None, -1))
+
+            # Start prefetching in a background thread
+            threading.Thread(target=prefetch_worker, daemon=True).start()
+
+            # Playback loop (consumes from queue and plays sequentially)
+            mp3_player = None
+            last_spoken_idx = -1
+            
+            while self.is_speaking and not getattr(self, "interrupted", False):
                 try:
-                    thread_id = threading.get_ident()
+                    queue_item = audio_queue.get(timeout=30.0)
+                    audio_file, media_type, s_idx = queue_item
                     
-                    if voice_str.startswith("kokoro:"):
-                        voice_profile = voice_str.split(":", 1)[1]
-                        import soundfile as sf
-                        temp_wav = f"temp_tts_stream_{thread_id}_{idx}.wav"
-                        samples, sample_rate = self.kokoro.create(sentence, voice=voice_profile, speed=1.0, lang="en-us")
-                        sf.write(temp_wav, samples, sample_rate)
-                        audio_queue.put((temp_wav, "wav"))
-                        
-                    elif voice_str.startswith("piper:") or voice_str == "piper":
-                        voice_profile = voice_str.split(":", 1)[1] if ":" in voice_str else "en_US-lessac-medium"
-                        piper_exe = os.path.join(self.models_dir, "piper", "piper", "piper.exe")
-                        voice_path = os.path.join(self.models_dir, "piper", f"{voice_profile}.onnx")
-                        temp_wav = f"temp_tts_stream_{thread_id}_{idx}.wav"
-                        
-                        import subprocess
-                        p = subprocess.Popen(
-                            [piper_exe, "--model", voice_path, "--output_file", temp_wav],
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-                        )
-                        p.communicate(input=sentence)
-                        audio_queue.put((temp_wav, "wav"))
-                        
-                    else:
-                        # Edge-TTS (Save to MP3)
-                        import edge_tts
-                        temp_mp3 = f"temp_tts_stream_{thread_id}_{idx}.mp3"
-                        selected_voice = voice_str
-                        if selected_voice.startswith("kokoro:") or selected_voice.startswith("piper:"):
-                            selected_voice = "en-US-GuyNeural"
-                            
-                        # Edge TTS async communicator
-                        async def run_edge_save():
-                            communicate = edge_tts.Communicate(sentence, selected_voice)
-                            await communicate.save(temp_mp3)
-                            
-                        loop = asyncio.new_event_loop()
-                        loop.run_until_complete(run_edge_save())
-                        loop.close()
-                        audio_queue.put((temp_mp3, "mp3"))
-                        
-                except Exception as e:
-                    logger.error(f"Prefetch failed for '{sentence}': {e}")
-                    audio_queue.put((sentence, "sapi"))
+                    if audio_file is None:
+                        break # Finished all sentences
                     
-            # Put None to signal end of stream
-            audio_queue.put((None, None))
-
-        # Start prefetching in a background thread
-        threading.Thread(target=prefetch_worker, daemon=True).start()
-
-        # Playback loop (consumes from queue and plays sequentially)
-        mp3_player = None
-        while self.is_speaking and not getattr(self, "interrupted", False):
-            try:
-                audio_file, media_type = audio_queue.get(timeout=30.0)
-                if audio_file is None:
-                    break # Finished all sentences
-                
-                if getattr(self, "interrupted", False):
+                    if getattr(self, "interrupted", False):
+                        break
+                    
+                    last_spoken_idx = s_idx
+                    
+                    if media_type == "wav":
+                        if winsound and os.path.exists(audio_file):
+                            winsound.PlaySound(audio_file, winsound.SND_FILENAME)
+                            
+                        if os.path.exists(audio_file):
+                            try:
+                                os.remove(audio_file)
+                            except Exception:
+                                pass
+                    elif media_type == "mp3":
+                        if os.path.exists(audio_file):
+                            import ctypes
+                            mci = ctypes.windll.winmm.mciSendStringW
+                            alias = f"mp3_{id(self)}_{int(time.time()*1000)}"
+                            self.active_player_alias = alias
+                            
+                            mci(f'open "{os.path.abspath(audio_file)}" alias {alias}', None, 0, 0)
+                            mci(f'play {alias}', None, 0, 0)
+                            
+                            buf = ctypes.create_unicode_buffer(256)
+                            while not getattr(self, "interrupted", False):
+                                mci(f'status {alias} mode', buf, 255, 0)
+                                if buf.value == "stopped" or buf.value == "":
+                                    break
+                                time.sleep(0.05)
+                                
+                            mci(f'close {alias}', None, 0, 0)
+                            self.active_player_alias = None
+                            
+                            try:
+                                os.remove(audio_file)
+                            except Exception:
+                                pass
+                    elif media_type == "sapi":
+                        self._speak_sapi(audio_file)
+                        
+                except queue.Empty:
+                    logger.warning("Speech playback timed out waiting for synthesized sentence.")
                     break
-                
-                if media_type == "wav":
-                    if winsound and os.path.exists(audio_file):
-                        # Use SND_ASYNC to allow immediate interrupt, wait via sleep
-                        winsound.PlaySound(audio_file, winsound.SND_FILENAME | winsound.SND_ASYNC)
-                        # We don't have an exact duration, but we can poll the interrupted flag
-                        # and rely on the next speech interrupting it anyway, but wait, winsound is basic.
-                        # For now, if interrupted during wav, the interrupt_speech() purges it.
-                        # Just sleep a bit. (A better approach is calculating duration, but this is a fallback).
-                        # Let's just use SND_FILENAME (blocking) and rely on Purge from the other thread.
-                        winsound.PlaySound(audio_file, winsound.SND_FILENAME)
-                        
-                    if os.path.exists(audio_file):
-                        try:
-                            os.remove(audio_file)
-                        except Exception:
-                            pass
-                elif media_type == "mp3":
-                    if os.path.exists(audio_file):
-                        if mp3_player is None:
-                            import win32com.client
-                            mp3_player = win32com.client.Dispatch("WMPlayer.OCX")
-                            self.active_player = mp3_player
-                        
-                        mp3_player.URL = os.path.abspath(audio_file)
-                        mp3_player.controls.play()
-                        
-                        start_time = time.time()
-                        while mp3_player.playState in (0, 9, 10) and time.time() - start_time < 2.0:
-                            if getattr(self, "interrupted", False):
-                                mp3_player.controls.stop()
-                                break
-                            time.sleep(0.05)
-                        while mp3_player.playState in (3, 6, 9):
-                            if getattr(self, "interrupted", False):
-                                mp3_player.controls.stop()
-                                break
-                            time.sleep(0.05)
-                        try:
-                            os.remove(audio_file)
-                        except Exception:
-                            pass
-                elif media_type == "sapi":
-                    self._speak_sapi(audio_file)
+                except Exception as e:
+                    logger.error(f"Playback loop exception: {e}")
+                    break
                     
-            except queue.Empty:
-                logger.warning("Speech playback timed out waiting for synthesized sentence.")
-                break
-            except Exception as e:
-                logger.error(f"Playback loop exception: {e}")
-                break
+            # Cleanup: If interrupted, drain the prefetch queue and delete unplayed temp files
+            while not audio_queue.empty():
+                try:
+                    queue_item = audio_queue.get_nowait()
+                    if queue_item[0] and os.path.exists(queue_item[0]):
+                        try:
+                            os.remove(queue_item[0])
+                        except: pass
+                except queue.Empty:
+                    break
+                    
+            if getattr(self, "interrupted", False) and last_spoken_idx >= 0:
+                unspoken = " ".join(sentences[last_spoken_idx:])
+                self.unspoken_text = unspoken
+                logger.info(f"Captured unspoken text due to interrupt: {self.unspoken_text}")
                 
-        self.is_speaking = False
+            self.is_speaking = False
 
     def _speak_kokoro(self, text, voice_profile):
         if not self.kokoro:
@@ -875,28 +956,25 @@ class AudioPipeline:
         communicate = edge_tts.Communicate(text, selected_voice)
         await communicate.save(temp_tts_mp3)
         
-        # Play the MP3 using WMPlayer.OCX
+        # Play the MP3 using MCI
         if os.path.exists(temp_tts_mp3):
-            import win32com.client
-            player = win32com.client.Dispatch("WMPlayer.OCX")
-            self.active_player = player
-            player.URL = os.path.abspath(temp_tts_mp3)
-            player.controls.play()
+            import ctypes
+            mci = ctypes.windll.winmm.mciSendStringW
+            alias = f"edge_mp3_{id(self)}_{int(time.time()*1000)}"
+            self.active_player_alias = alias
             
-            # Wait for playback to start
-            start_time = time.time()
-            while player.playState in (0, 9, 10) and time.time() - start_time < 2.0:
-                if getattr(self, "interrupted", False):
-                    player.controls.stop()
+            mci(f'open "{os.path.abspath(temp_tts_mp3)}" alias {alias}', None, 0, 0)
+            mci(f'play {alias}', None, 0, 0)
+            
+            buf = ctypes.create_unicode_buffer(256)
+            while not getattr(self, "interrupted", False):
+                mci(f'status {alias} mode', buf, 255, 0)
+                if buf.value == "stopped" or buf.value == "":
                     break
                 time.sleep(0.05)
                 
-            # Wait until finished
-            while player.playState in (3, 6, 9):
-                if getattr(self, "interrupted", False):
-                    player.controls.stop()
-                    break
-                time.sleep(0.05)
+            mci(f'close {alias}', None, 0, 0)
+            self.active_player_alias = None
         
         # Clean up
         if os.path.exists(temp_tts_mp3):

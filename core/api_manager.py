@@ -123,7 +123,7 @@ class APIManager:
         logger.error("All Groq keys failed. Falling back to Gemini.")
         return self.generate_with_gemini(prompt, system_instruction, model="gemini-2.5-flash", json_mode=json_mode, retries=retries)
 
-    def transcribe_audio(self, audio_file_path, retries=3):
+    def transcribe_audio_groq(self, audio_file_path, retries=3):
         """Transcribe audio using Groq's Whisper API."""
         for attempt in range(retries):
             try:
@@ -136,10 +136,35 @@ class APIManager:
                     )
                     return translation
             except Exception as e:
-                logger.error(f"STT transcription error (Attempt {attempt+1}/{retries}): {e}")
+                logger.error(f"Groq STT error (Attempt {attempt+1}/{retries}): {e}")
                 self.rotate_groq_key()
                 time.sleep(1)
-        return ""
+        raise Exception("All Groq keys failed for STT.")
+
+    def transcribe_audio_gemini(self, audio_file_path, retries=3):
+        """Transcribe audio using Gemini's native audio multimodal API."""
+        for attempt in range(retries):
+            try:
+                client = self.get_gemini_client()
+                audio_file = client.files.upload(file=audio_file_path)
+                
+                response = client.models.generate_content(
+                    model='gemini-2.5-flash',
+                    contents=[audio_file, "Please transcribe this audio accurately. Output ONLY the raw transcription in its original language, with absolutely no conversational filler or markdown tags."]
+                )
+                
+                # Cleanup the uploaded file
+                try:
+                    client.files.delete(name=audio_file.name)
+                except: pass
+                
+                if response and response.text:
+                    return response.text.strip()
+            except Exception as e:
+                logger.error(f"Gemini STT error (Attempt {attempt+1}/{retries}): {e}")
+                self.rotate_gemini_key()
+                time.sleep(1)
+        raise Exception("All Gemini keys failed for STT.")
 
     def generate_embedding(self, text, retries=5):
         """Generate text embedding using Gemini's gemini-embedding-2 model."""

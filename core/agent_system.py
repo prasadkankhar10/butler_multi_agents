@@ -24,7 +24,8 @@ class Agent:
             f"1. Always stay in character. Speak and think according to your personality and role.\n"
             f"2. You can talk to other agents by asking your system broker. To query memory, talk to the 'MemoryAgent'.\n"
             f"3. Keep your answers concise, clear, and actionable. Avoid long-winded output.\n"
-            f"4. If you need to make changes to the codebase, delegate or coordinate with the 'CodingAgent'."
+            f"4. If you need to make changes to the codebase, delegate or coordinate with the 'CodingAgent'.\n"
+            f"5. IMPORTANT: You are Multilingual. If the user speaks to you in Hindi, Marathi, or any other language, you MUST reply naturally in that exact same language. Do not force English if the user speaks another language."
         )
 
     def set_broker(self, broker):
@@ -130,6 +131,16 @@ class AgentSystem:
         try:
             # Inject Global Context (User Profile + Agent Persona)
             context_header = ""
+            
+            import os
+            # 1. Base Persona Injection (Read-Only)
+            persona_path = os.path.join("personas", f"{recipient_name}.md")
+            if os.path.exists(persona_path):
+                with open(persona_path, "r", encoding="utf-8") as f:
+                    base_persona = f.read().strip()
+                if base_persona:
+                    context_header += f"[YOUR IMMUTABLE BASE PERSONA AND INSTRUCTIONS:\n{base_persona}\n]\n\n"
+
             if "MemoryAgent" in self.agents:
                 memory_store = self.agents["MemoryAgent"].store
                 
@@ -139,13 +150,17 @@ class AgentSystem:
                     profile_str = ", ".join([f"{k}: {v}" for k, v in profile.items()])
                     context_header += f"[GLOBAL SYSTEM MEMORY - User Context: {profile_str}]\n"
                 
-                # Get Agent Evolved Persona
+                # Get Agent Evolved Persona (Soft Memory)
                 evolved_traits = memory_store.get_agent_persona(recipient_name)
                 if evolved_traits:
                     context_header += f"[YOUR LONG-TERM EVOLVED PERSONA TRAITS:\n{evolved_traits}\n(Incorporate these traits into your behavior seamlessly)]\n"
             
             enriched_content = f"{context_header}\n{content}" if context_header else content
-
+            
+            if hasattr(self, "audio_pipeline") and getattr(self.audio_pipeline, "unspoken_text", ""):
+                unspoken = self.audio_pipeline.unspoken_text
+                enriched_content += f"\n\n[SYSTEM: You were interrupted while speaking! You had this remaining to say: \"{unspoken}\". The user interrupted with the message above. Decide if you should answer them and then naturally continue your previous thought, or drop it completely if the context shifted.]"
+                self.audio_pipeline.unspoken_text = ""
             # Let the receiving agent process the message
             response = recipient_agent.receive_message(sender_name, enriched_content)
             self.log_message(recipient_name, sender_name, response)

@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import ForceGraph2D from 'react-force-graph-2d';
 import { 
   Mic, MicOff, Settings, Terminal, Cpu, MessageSquare, 
-  Key, Send, RefreshCw, Info, Lock, Volume2, Plus, Trash2, SendHorizontal, AlertTriangle, Edit2, Check, X
+  Key, Send, RefreshCw, Info, Lock, Volume2, Plus, Trash2, SendHorizontal, AlertTriangle, Edit2, Check, X, User
 } from 'lucide-react';
 
 export default function App() {
@@ -332,6 +332,13 @@ export default function App() {
           >
             <Cpu class="w-3.5 h-3.5" />
             MEMORY GRAPH
+          </button>
+          <button 
+            onClick={() => setActiveTab('personas')}
+            class={`flex items-center gap-2 px-4 py-1.5 rounded-md text-xs font-semibold tracking-wider transition-all duration-300 ${activeTab === 'personas' ? 'bg-cyan-accent/15 text-cyan-accent glow-cyan' : 'text-slate-400 hover:text-slate-200'}`}
+          >
+            <User class="w-3.5 h-3.5" />
+            PERSONA STUDIO
           </button>
           <button 
             onClick={() => setActiveTab('config')}
@@ -814,6 +821,10 @@ export default function App() {
             </div>
           </div>
         )}
+
+        {activeTab === 'personas' && (
+          <PersonaStudio httpUrl={httpUrl} />
+        )}
       </main>
     </div>
   );
@@ -1113,3 +1124,98 @@ const MemoryManager = ({ httpUrl }) => {
     </div>
   );
 };
+
+// --- Persona Studio Component ---
+export const PersonaStudio = ({ httpUrl }) => {
+  const [selectedAgent, setSelectedAgent] = React.useState('Supervisor');
+  const [personaContent, setPersonaContent] = React.useState("");
+  const [isSaving, setIsSaving] = React.useState(false);
+  const [saveStatus, setSaveStatus] = React.useState("");
+
+  const agents = ['Supervisor', 'MemoryAgent', 'CodingAgent', 'AssistantAgent', 'SocialAgent'];
+
+  const defaultTemplate = `# Identity & Backstory
+[Write a detailed backstory for this agent here. What are their goals? Who are they?]
+
+# Tone & Communication Style
+[How do they speak? Are they formal, casual, sarcastic, robotic?]
+
+# Strict Rules (Forbidden Actions)
+- [Rule 1]
+- [Rule 2]
+`;
+
+  React.useEffect(() => {
+    fetchPersona(selectedAgent);
+  }, [selectedAgent]);
+
+  const fetchPersona = async (agentName) => {
+    try {
+      setSaveStatus("");
+      const res = await fetch(`${httpUrl}/api/personas/${agentName}`);
+      const data = await res.json();
+      setPersonaContent(data.content || defaultTemplate);
+    } catch (e) {
+      console.error("Failed to fetch persona", e);
+      setPersonaContent(defaultTemplate);
+    }
+  };
+
+  const handleSave = async () => {
+    setIsSaving(true);
+    setSaveStatus("");
+    try {
+      await fetch(`${httpUrl}/api/personas/${selectedAgent}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: personaContent })
+      });
+      setSaveStatus("Saved successfully!");
+    } catch (e) {
+      console.error("Failed to save persona", e);
+      setSaveStatus("Failed to save.");
+    }
+    setIsSaving(false);
+    setTimeout(() => setSaveStatus(""), 3000);
+  };
+
+  return (
+    <div className="flex-1 overflow-y-auto p-8 space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-xl font-bold font-orbit text-cyan-accent glow-cyan">PERSONA STUDIO</h2>
+          <p className="text-sm text-slate-400 mt-1">Define the immutable Base Personas for your agents using Markdown.</p>
+        </div>
+        <div className="flex items-center gap-4">
+          <select 
+            value={selectedAgent}
+            onChange={(e) => setSelectedAgent(e.target.value)}
+            className="bg-dark-800 border border-slate-700 rounded-lg px-4 py-2 text-sm text-slate-200 focus:outline-none focus:border-cyan-accent"
+          >
+            {agents.map(a => <option key={a} value={a}>{a}</option>)}
+          </select>
+          <button 
+            onClick={handleSave}
+            disabled={isSaving}
+            className="bg-purple-600 hover:bg-purple-500 disabled:opacity-50 text-white px-6 py-2 rounded-lg font-bold text-xs tracking-widest shadow-[0_0_15px_rgba(147,51,234,0.3)] transition-all"
+          >
+            {isSaving ? "SAVING..." : "SAVE PERSONA"}
+          </button>
+        </div>
+      </div>
+      
+      {saveStatus && <div className={`text-xs font-bold ${saveStatus.includes('success') ? 'text-green-400' : 'text-red-400'}`}>{saveStatus}</div>}
+
+      <div className="h-[600px] rounded-xl overflow-hidden border border-slate-700/50 shadow-lg">
+        <textarea
+          value={personaContent}
+          onChange={(e) => setPersonaContent(e.target.value)}
+          className="w-full h-full bg-dark-900/60 p-6 text-sm text-slate-200 font-mono focus:outline-none resize-none leading-relaxed"
+          placeholder="Write your markdown persona here..."
+          spellCheck="false"
+        />
+      </div>
+    </div>
+  );
+};
+

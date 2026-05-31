@@ -281,6 +281,23 @@ async def update_semantic_memory(mem_id: int, request: Request):
         return {"status": "success"}
     return {"error": "Failed to generate embedding"}
 
+@app.get("/api/personas/{agent_name}")
+def get_persona(agent_name: str):
+    file_path = os.path.join("personas", f"{agent_name}.md")
+    if os.path.exists(file_path):
+        with open(file_path, "r", encoding="utf-8") as f:
+            return {"content": f.read()}
+    return {"content": ""}
+
+@app.post("/api/personas/{agent_name}")
+async def save_persona(agent_name: str, request: Request):
+    data = await request.json()
+    content = data.get("content", "")
+    file_path = os.path.join("personas", f"{agent_name}.md")
+    with open(file_path, "w", encoding="utf-8") as f:
+        f.write(content)
+    return {"status": "success"}
+
 @app.post("/api/memories/semantic")
 async def add_semantic_memory(request: Request):
     data = await request.json()
